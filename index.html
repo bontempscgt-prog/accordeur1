@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1e1e1e">
+<title>Accordeur Saxophone</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #111; color: #eee; min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 16px; }
+  h1 { font-size: 20px; margin: 8px 0 16px; }
+  .toggle { display: flex; gap: 8px; margin-bottom: 20px; }
+  .toggle button { background: #333; color: #ccc; border: none; border-radius: 8px; padding: 10px 18px; font-size: 15px; cursor: pointer; }
+  .toggle button.active { background: #3b82f6; color: #fff; }
+  #note { font-size: 110px; font-weight: 700; line-height: 1; margin: 10px 0; min-height: 110px; }
+  #freq { font-size: 16px; color: #aaa; margin-bottom: 20px; }
+  .meter { position: relative; width: 90%; max-width: 420px; height: 40px; background: #222; border-radius: 10px; overflow: hidden; }
+  .meter .center { position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: #666; transform: translateX(-1px); }
+  .meter .needle { position: absolute; top: 4px; bottom: 4px; width: 6px; background: #22c55e; border-radius: 3px; left: 50%; transform: translateX(-3px); transition: left 0.1s linear, background 0.2s; }
+  #cents { margin-top: 10px; font-size: 18px; }
+  #status { margin-top: 20px; font-size: 14px; color: #888; text-align: center; }
+  button.start { margin-top: 24px; background: #22c55e; color: #fff; border: none; border-radius: 12px; padding: 14px 28px; font-size: 18px; cursor: pointer; }
+  button.start.stop { background: #ef4444; }
+  .ref { margin-top: 16px; font-size: 14px; color: #888; }
+  .ref input { width: 70px; background: #222; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 4px; }
+</style>
+</head>
+<body>
+<h1>🎷 Accordeur Saxophone</h1>
+
+<div class="toggle">
+  <button id="btnBb" class="active">Sib (Bb)</button>
+  <button id="btnEb">Mib (Eb)</button>
+</div>
+
+<div id="note">--</div>
+<div id="freq">0.0 Hz</div>
+
+<div class="meter">
+  <div class="center"></div>
+  <div class="needle" id="needle"></div>
+</div>
+<div id="cents">Écart : 0 cents</div>
+
+<button class="start" id="startBtn">Démarrer</button>
+<div id="status">Joue une note sur ton saxophone</div>
+
+<div class="ref">Référence La : <input type="number" id="refA" value="440" min="400" max="480" step="0.5"> Hz</div>
+
+<script>
+const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+
+// Décalage de transposition en demi-tons : le saxophone sonne le son réel
+// (pour afficher la note écrite, on ajoute l'intervalle de transposition).
+// Sib (Bb) : sonne une 9e majeure plus bas -> écrit = réel + 2 demi-tons
+// Mib (Eb) : sonne une sixte majeure plus bas -> écrit = réel + 9 demi-tons
+const TRANSPOSE = { Bb: 2, Eb: 9 };
+let transposition = "Bb";
+
+let audioCtx, analyser, buffer, stream, running = false, rafId;
+
+const noteEl = document.getElementById("note");
+const freqEl = document.getElementById("freq");
+const needle = document.getElementById("needle");
+const centsEl = document.getElementById("cents");
+const statusEl = document.getElementById("status");
+const startBtn = document.getElementById("startBtn");
+const refInput = document.getElementById("refA");
+
+function setTransposition(t) {
+  transposition = t;
+  document.getElementById("btnBb").classList.toggle("active", t === "Bb");
+  document.getElementById("btnEb").classList.toggle("active", t === "Eb");
+}
+document.getElementById("btnBb").onclick = () => setTransposition("Bb");
+document.getElementById("btnEb").onclick = () => setTransposition("Eb");
+
+// Autocorrélation pour trouver la fréquence fondamentale
+function autoCorrelate(buf, sampleRate) {
+  let rms = 0;
+  for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+  rms = Math.sqrt(rms / buf.length);
+  if (rms < 0.01) return -1;
+
+  let bestOffset = -1, bestCorr = 0;
+  const minLag = Math.floor(sampleRate / 1500); // ~1500 Hz max
+  const maxLag = Math.floor(sampleRate / 60);   // ~60 Hz min
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let corr = 0;
+    for (let i = 0; i < buf.length - lag; i++) corr += buf[i] * buf[i + lag];
+    if (corr > bestCorr) { bestCorr = corr; bestOffset = lag; }
+  }
+  if (bestOffset === -1) return -1;
+  return sampleRate / bestOffset;
+}
+
+function freqToNoteInfo(freq, refA) {
+  const semitones = 12 * Math.log2(freq / refA); // par rapport au La de référence
+  const rounded = Math.round(semitones);
+  const cents = Math.round((semitones - rounded) * 100);
+  const midi = rounded + 69; // La 440 = MIDI 69
+  const noteIndex = ((midi % 12) + 12) % 12;
+  const octave = Math.floor(midi / 12) - 1;
+  return { name: NOTE_NAMES[noteIndex], octave, cents, midi };
+}
+
+function update() {
+  analyser.getFloatTimeDomainData(buffer);
+  const freq = autoCorrelate(buffer, audioCtx.sampleRate);
+  const refA = parseFloat(refInput.value) || 440;
+
+  if (freq > 0) {
+    const info = freqToNoteInfo(freq, refA);
+    // Note écrite = note réelle + décalage de transposition
+    const writtenMidi = info.midi + TRANSPOSE[transposition];
+    const writtenName = NOTE_NAMES[((writtenMidi % 12) + 12) % 12];
+    noteEl.textContent = writtenName;
+    freqEl.textContent = freq.toFixed(1) + " Hz";
+
+    const c = Math.max(-50, Math.min(50, info.cents));
+    needle.style.left = (50 + c) + "%";
+    needle.style.background = Math.abs(c) <= 5 ? "#22c55e" : (Math.abs(c) <= 20 ? "#eab308" : "#ef4444");
+    centsEl.textContent = "Écart : " + (info.cents > 0 ? "+" : "") + info.cents + " cents";
+    statusEl.textContent = Math.abs(info.cents) <= 5 ? "Accordé ✅" : (info.cents > 0 ? "Trop haut, baisse un peu" : "Trop bas, monte un peu");
+  } else {
+    freqEl.textContent = "0.0 Hz";
+    statusEl.textContent = "Joue une note sur ton saxophone";
+  }
+  rafId = requestAnimationFrame(update);
+}
+
+async function start() {
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const src = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  buffer = new Float32Array(analyser.fftSize);
+  src.connect(analyser);
+  running = true;
+  startBtn.textContent = "Arrêter";
+  startBtn.classList.add("stop");
+  update();
+}
+
+function stop() {
+  running = false;
+  cancelAnimationFrame(rafId);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (audioCtx) audioCtx.close();
+  startBtn.textContent = "Démarrer";
+  startBtn.classList.remove("stop");
+  noteEl.textContent = "--";
+  freqEl.textContent = "0.0 Hz";
+  statusEl.textContent = "Joue une note sur ton saxophone";
+}
+
+startBtn.onclick = async () => {
+  try {
+    if (running) stop(); else await start();
+  } catch (e) {
+    statusEl.textContent = "Micro refusé ou indisponible : " + e.message;
+  }
+};
+</script>
+</body>
+</html>
